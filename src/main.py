@@ -1,4 +1,5 @@
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from workers import asgi, env
 import httpx2 as httpx
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
+from urllib.parse import parse_qs, urlsplit
 
 
 # ============================================================
@@ -17,7 +19,7 @@ import re
 
 app = FastAPI(
     title="AI Video Summarizer API",
-    version="9.4.4"
+    version="9.4.5"
 )
 
 
@@ -1479,13 +1481,18 @@ def error_response(
     error_type="server_error",
     status=500
 ):
-    return {
+    """Return a consistent JSON error body with a real HTTP status code."""
+    payload = {
         "status": "error",
-        "message": message,
-        "error": message,
+        "message": str(message),
+        "error": str(message),
         "error_type": error_type,
         "http_status": status
     }
+    return JSONResponse(
+        status_code=status,
+        content=payload
+    )
 
 
 # ============================================================
@@ -1495,49 +1502,52 @@ def error_response(
 def normalize_youtube_url(
     url
 ):
-    if not isinstance(
-        url,
-        str
-    ):
+    """Accept only canonical YouTube hosts and supported video URL forms."""
+    if not isinstance(url, str):
         return ""
 
-    url = url.strip()
-
-    if not url:
+    raw_url = url.strip()
+    if not raw_url:
         return ""
 
-    url = re.sub(
-        r"\s+",
-        "",
-        url
-    )
+    # Preserve compatibility with URLs pasted without an explicit scheme.
+    if "://" not in raw_url:
+        raw_url = "https://" + raw_url
 
-    patterns = [
-        r"youtube\.com/watch\?[^#]*v=([A-Za-z0-9_-]{11})",
-        r"youtu\.be/([A-Za-z0-9_-]{11})",
-        r"youtube\.com/shorts/([A-Za-z0-9_-]{11})"
-    ]
+    try:
+        parsed = urlsplit(raw_url)
+    except Exception:
+        return ""
 
-    for pattern in patterns:
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
 
-        match = re.search(
-            pattern,
-            url,
-            re.IGNORECASE
-        )
+    host = (parsed.hostname or "").lower().rstrip(".")
+    allowed_hosts = {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtu.be"
+    }
+    if host not in allowed_hosts:
+        return ""
 
-        if match:
+    video_id = ""
+    if host.endswith("youtu.be"):
+        video_id = parsed.path.strip("/").split("/")[0]
+    elif parsed.path.rstrip("/") == "/watch":
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+    else:
+        path_parts = [part for part in parsed.path.split("/") if part]
+        if len(path_parts) >= 2 and path_parts[0].lower() in ("shorts", "embed", "live"):
+            video_id = path_parts[1]
 
-            video_id = match.group(
-                1
-            )
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
+        return ""
 
-            return (
-                "https://www.youtube.com/watch?v="
-                + video_id
-            )
-
-    return ""
+    return "https://www.youtube.com/watch?v=" + video_id
 
 
 # ============================================================
@@ -1883,7 +1893,7 @@ async def quota_status():
 
 
 class AIQuotaError(RuntimeError):
-    """Workers AI daily quota is unavailable for the current UTC day."""
+    """Gemini API quota or rate limit is currently unavailable."""
 
 
 async def run_ai(
@@ -1972,15 +1982,24 @@ async def run_ai(
                     + str(error_data)
                 )
 
+                # Quota/rate-limit responses should not be retried blindly.
+                if response.status_code == 429:
+                    raise AIQuotaError(
+                        "Gemini API rate limit or quota limit reached. "
+                        "Please retry later or check the Gemini API quota."
+                    )
+
                 errors.append(message)
 
-                if attempt < AI_RETRIES:
-                    await asyncio.sleep(
-                        0.8 * (attempt + 1)
-                    )
+                if response.status_code >= 500 and attempt < AI_RETRIES:
+                    await asyncio.sleep(0.8 * (attempt + 1))
                     continue
 
-                raise RuntimeError(message)
+                # Do not expose raw provider response details to API clients.
+                raise RuntimeError(
+                    "Gemini API request failed with HTTP "
+                    + str(response.status_code)
+                )
 
             data = response.json()
 
@@ -1988,8 +2007,7 @@ async def run_ai(
 
             if not candidates:
                 raise RuntimeError(
-                    "Gemini API returned no candidates: "
-                    + str(data)
+                    "Gemini API returned no usable candidate."
                 )
 
             content = candidates[0].get(
@@ -2019,21 +2037,30 @@ async def run_ai(
 
             return result
 
+        except AIQuotaError:
+            raise
+
         except Exception as error:
 
             message = str(error)
-
             errors.append(message)
 
-            if attempt < AI_RETRIES:
-                await asyncio.sleep(
-                    0.8 * (attempt + 1)
-                )
-            else:
-                raise RuntimeError(
-                    "Gemini AI request failed. "
-                    + " | ".join(errors)
-                )
+            # Retry transient transport failures and provider HTTP 5xx only.
+            is_retryable_http_5xx = message.startswith(
+                "Gemini API request failed with HTTP 5"
+            )
+            is_transport_error = not isinstance(error, RuntimeError)
+
+            if (
+                attempt < AI_RETRIES
+                and (is_retryable_http_5xx or is_transport_error)
+            ):
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
+
+            raise RuntimeError(
+                "Gemini AI request could not be completed."
+            ) from error
 
 
 async def run_ai_json(
@@ -2069,6 +2096,9 @@ async def run_ai_json(
             )
 
             return parse_ai_json(result)
+
+        except AIQuotaError:
+            raise
 
         except Exception as error:
 
@@ -4577,11 +4607,10 @@ AGGREGATION DATA:
             502
         )
 
-    except Exception as error:
+    except Exception:
 
         return error_response(
-            "Unexpected server error: "
-            + str(error),
+            "Unexpected server error. Please try again later.",
             "server_error",
             500
         )
@@ -4593,12 +4622,21 @@ AGGREGATION DATA:
 
 @app.get("/quota-status")
 async def quota_status_endpoint():
+    # Gemini account-wide quota is not represented by the legacy
+    # Cloudflare Workers AI neuron counter. Do not report that counter
+    # as if it described Gemini usage.
     return {
-        "version": "9.4.4",
-        "provider": "Cloudflare Workers AI",
-        "primary_model": AI_MODEL,
-        "fallback_model": AI_FALLBACK_MODEL,
-        "quota": await quota_status()
+        "version": "9.4.5",
+        "provider": "Google Gemini API",
+        "primary_model": "gemini-3.5-flash-lite",
+        "quota": {
+            "status": "provider_managed",
+            "usage_tracking": "not_configured",
+            "message": (
+                "Gemini quota and rate limits are enforced by Google. "
+                "This endpoint does not currently have account-wide usage data."
+            )
+        }
     }
 
 
@@ -4626,7 +4664,7 @@ async def ai_test():
                 "ok",
 
             "version":
-                "9.4.3",
+                "9.4.5",
 
             "ai":
                 parsed,
@@ -4650,7 +4688,7 @@ async def ai_test():
                 "error",
 
             "version":
-                "9.4.3",
+                "9.4.5",
 
             "primary_model":
                 AI_MODEL,
@@ -4687,7 +4725,7 @@ async def root():
             "AI Video Summarizer API",
 
         "version":
-            "9.4.3"
+            "9.4.5"
     }
 
 
@@ -4703,7 +4741,7 @@ async def health():
             "ok",
 
         "version":
-            "9.4.3"
+            "9.4.5"
     }
 
 
@@ -4958,14 +4996,20 @@ async def analyze(
 
     except AIQuotaError as error:
 
-        return {
-            "status": "error",
-            "message": str(error),
-            "error": str(error),
-            "error_type": "ai_quota_exhausted",
-            "http_status": 429,
-            "quota": await quota_status()
-        }
+        return JSONResponse(
+            status_code=429,
+            content={
+                "status": "error",
+                "message": str(error),
+                "error": str(error),
+                "error_type": "ai_quota_exhausted",
+                "http_status": 429,
+                "quota": {
+                    "status": "provider_managed",
+                    "provider": "Google Gemini API"
+                }
+            }
+        )
 
     except RuntimeError as error:
 
@@ -4978,8 +5022,7 @@ async def analyze(
     except Exception as error:
 
         return error_response(
-            "Unexpected server error: "
-            + str(error),
+            "Unexpected server error. Please try again later.",
             "server_error",
             500
         )
