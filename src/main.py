@@ -1893,7 +1893,7 @@ async def quota_status():
 
 
 class AIQuotaError(RuntimeError):
-    """Workers AI daily quota is unavailable for the current UTC day."""
+    """Gemini API quota or rate limit is currently unavailable."""
 
 
 async def run_ai(
@@ -2096,6 +2096,9 @@ async def run_ai_json(
             )
 
             return parse_ai_json(result)
+
+        except AIQuotaError:
+            raise
 
         except Exception as error:
 
