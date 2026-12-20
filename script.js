@@ -2752,8 +2752,8 @@ function getErrorMessage(
                 );
 
             return (
-                "AI quota sementara habis. " +
-                "Sistem akan otomatis mencoba kembali setelah reset Cloudflare pada " +
+                "Batas kuota atau laju permintaan Gemini sedang tercapai. " +
+                "Sistem akan otomatis mencoba kembali setelah batas reset dari Google pada " +
                 localReset +
                 "."
             );
@@ -2762,7 +2762,7 @@ function getErrorMessage(
 
         return (
             "AI quota sementara habis. " +
-            "Sistem akan otomatis mencoba kembali setelah reset harian Cloudflare."
+            "Sistem akan otomatis mencoba kembali setelah kuota Gemini tersedia kembali."
         );
 
     }
@@ -2798,9 +2798,9 @@ function getErrorMessage(
     ) {
 
         return (
-            "AI quota Cloudflare sedang mencapai batas harian. " +
-            "Aplikasi akan menunggu reset quota harian Cloudflare " +
-            "dan dapat digunakan kembali setelah reset."
+            "Batas kuota atau laju permintaan Gemini sedang tercapai. " +
+            "Silakan coba kembali nanti atau periksa kuota Gemini " +
+            "dan pastikan konfigurasi API Gemini masih valid."
         );
 
     }
