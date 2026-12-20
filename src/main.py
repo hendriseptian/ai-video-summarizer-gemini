@@ -1982,8 +1982,6 @@ async def run_ai(
                     + str(error_data)
                 )
 
-                errors.append(message)
-
                 # Quota/rate-limit responses should not be retried blindly.
                 if response.status_code == 429:
                     raise AIQuotaError(
@@ -2009,8 +2007,7 @@ async def run_ai(
 
             if not candidates:
                 raise RuntimeError(
-                    "Gemini API returned no candidates: "
-                    + str(data)
+                    "Gemini API returned no usable candidate."
                 )
 
             content = candidates[0].get(
@@ -2046,18 +2043,24 @@ async def run_ai(
         except Exception as error:
 
             message = str(error)
-
             errors.append(message)
 
-            if attempt < AI_RETRIES:
-                await asyncio.sleep(
-                    0.8 * (attempt + 1)
-                )
-            else:
-                raise RuntimeError(
-                    "Gemini AI request failed. "
-                    + " | ".join(errors)
-                )
+            # Retry transient transport failures and provider HTTP 5xx only.
+            is_retryable_http_5xx = message.startswith(
+                "Gemini API request failed with HTTP 5"
+            )
+            is_transport_error = not isinstance(error, RuntimeError)
+
+            if (
+                attempt < AI_RETRIES
+                and (is_retryable_http_5xx or is_transport_error)
+            ):
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
+
+            raise RuntimeError(
+                "Gemini AI request could not be completed."
+            ) from error
 
 
 async def run_ai_json(
@@ -5016,8 +5019,7 @@ async def analyze(
     except Exception as error:
 
         return error_response(
-            "Unexpected server error: "
-            + str(error),
+            "Unexpected server error. Please try again later.",
             "server_error",
             500
         )
